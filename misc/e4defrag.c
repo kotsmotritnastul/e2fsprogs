@@ -87,6 +87,8 @@
 /* The mode of defrag */
 #define DETAIL			0x01
 #define STATISTIC		0x02
+#define SORT_ASC		0x04
+#define SORT_DESC		0x08
 
 #define DEVNAME			0
 #define DIRNAME			1
@@ -114,8 +116,8 @@
 
 /* The following macros are error message */
 #define MSG_USAGE		\
-"Usage	: e4defrag [-v] file...| directory...| device...\n\
-	: e4defrag  -c  file...| directory...| device...\n"
+"Usage	: e4defrag [-v] [-s|-S] file...| directory...| device...\n\
+	: e4defrag  -c  [-s|-S] file...| directory...| device...\n"
 
 #define NGMSG_EXT4		"Filesystem is not ext4 filesystem"
 #define NGMSG_FILE_EXTENT	"Failed to get file extents"
@@ -180,7 +182,15 @@ static __u8 log_groups_per_flex;
 static __u32 blocks_per_group;
 static __u32 feature_incompat;
 static ext4_fsblk_t	files_block_count;
+struct file_list_entry {
+	char *path;
+	struct stat64 st;
+};
+
 static struct frag_statistic_ino	frag_rank[SHOW_FRAG_FILES];
+static struct file_list_entry	*file_list = NULL;
+static size_t	file_list_count = 0;
+static size_t	file_list_cap = 0;
 
 
 /*
@@ -323,12 +333,56 @@ static int is_ext4(const char *file, char devname[PATH_MAX + 1])
  * @flag:		file type.
  * @ftwbuf:		the pointer of a struct FTW.
  */
-static int calc_entry_counts(const char *file EXT2FS_ATTR((unused)),
+static void free_file_list(void)
+{
+	size_t i;
+
+	for (i = 0; i < file_list_count; i++)
+		FREE(file_list[i].path);
+	FREE(file_list);
+	file_list = NULL;
+	file_list_count = 0;
+	file_list_cap = 0;
+}
+
+static int compare_file_size_asc(const void *a, const void *b)
+{
+	const struct file_list_entry *fa = (const struct file_list_entry *)a;
+	const struct file_list_entry *fb = (const struct file_list_entry *)b;
+
+	if (fa->st.st_size < fb->st.st_size)
+		return -1;
+	if (fa->st.st_size > fb->st.st_size)
+		return 1;
+	return 0;
+}
+
+static int compare_file_size_desc(const void *a, const void *b)
+{
+	return compare_file_size_asc(b, a);
+}
+
+static int collect_entries(const char *file,
 		const struct stat64 *buf, int flag EXT2FS_ATTR((unused)),
 		struct FTW *ftwbuf EXT2FS_ATTR((unused)))
 {
-	if (S_ISREG(buf->st_mode))
+	if (S_ISREG(buf->st_mode)) {
+		if (file_list_count >= file_list_cap) {
+			size_t new_cap = file_list_cap ? file_list_cap * 2 : 1024;
+			struct file_list_entry *tmp = realloc(file_list,
+				new_cap * sizeof(struct file_list_entry));
+			if (!tmp)
+				return -1;
+			file_list = tmp;
+			file_list_cap = new_cap;
+		}
+		file_list[file_list_count].path = strdup(file);
+		if (!file_list[file_list_count].path)
+			return -1;
+		file_list[file_list_count].st = *buf;
+		file_list_count++;
 		regular_count++;
+	}
 
 	total_count++;
 
@@ -1687,13 +1741,21 @@ int main(int argc, char *argv[])
 	if (argc == 1)
 		goto out;
 
-	while ((opt = getopt(argc, argv, "vc")) != EOF) {
+	while ((opt = getopt(argc, argv, "vcsS")) != EOF) {
 		switch (opt) {
 		case 'v':
 			mode_flag |= DETAIL;
 			break;
 		case 'c':
 			mode_flag |= STATISTIC;
+			break;
+		case 's':
+			mode_flag &= ~SORT_DESC;
+			mode_flag |= SORT_ASC;
+			break;
+		case 'S':
+			mode_flag &= ~SORT_ASC;
+			mode_flag |= SORT_DESC;
 			break;
 		default:
 			goto out;
@@ -1719,6 +1781,7 @@ int main(int argc, char *argv[])
 		blocks_per_group = 0;
 		feature_incompat = 0;
 		log_groups_per_flex = 0;
+		free_file_list();
 
 		memset(dir_name, 0, PATH_MAX + 1);
 		memset(dev_name, 0, PATH_MAX + 1);
@@ -1857,7 +1920,21 @@ int main(int argc, char *argv[])
 					PATH_MAX - strlen(lost_found_dir));
 			}
 
-			nftw64(dir_name, calc_entry_counts, FTW_OPEN_FD, flags);
+			if (nftw64(dir_name, collect_entries, FTW_OPEN_FD, flags) < 0) {
+				perror("Failed to traverse directory");
+				free_file_list();
+				continue;
+			}
+			total_count = file_list_count;
+
+			if (file_list_count > 1) {
+				if (mode_flag & SORT_ASC)
+					qsort(file_list, file_list_count,
+					      sizeof(struct file_list_entry), compare_file_size_asc);
+				else if (mode_flag & SORT_DESC)
+					qsort(file_list, file_list_count,
+					      sizeof(struct file_list_entry), compare_file_size_desc);
+			}
 
 			if (mode_flag & STATISTIC) {
 				if (mode_flag & DETAIL)
@@ -1867,12 +1944,16 @@ int main(int argc, char *argv[])
 				if (!(mode_flag & DETAIL) &&
 						current_uid != ROOT_UID) {
 					printf(" Done.\n");
+					free_file_list();
 					success_flag = 1;
 					continue;
 				}
 
-				nftw64(dir_name, file_statistic,
-							FTW_OPEN_FD, flags);
+				{
+					size_t idx;
+					for (idx = 0; idx < file_list_count; idx++)
+						file_statistic(file_list[idx].path, &file_list[idx].st, FTW_F, NULL);
+				}
 
 				if (succeed_cnt != 0 &&
 					current_uid == ROOT_UID) {
@@ -1910,8 +1991,12 @@ int main(int argc, char *argv[])
 				}
 				break;
 			}
-			/* File tree walk */
-			nftw64(dir_name, file_defrag, FTW_OPEN_FD, flags);
+			{
+				size_t idx;
+				for (idx = 0; idx < file_list_count; idx++)
+					file_defrag(file_list[idx].path, &file_list[idx].st, FTW_F, NULL);
+			}
+			free_file_list();
 			printf("\n\tSuccess:\t\t\t[ %u/%u ]\n", succeed_cnt,
 				total_count);
 			printf("\tFailure:\t\t\t[ %u/%u ]\n",
